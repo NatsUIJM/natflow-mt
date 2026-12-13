@@ -1,13 +1,15 @@
-"""Flexible input loaders (TXT, MD, JSON chunk manifest, PDF pages/chapters) and semantic chunker."""
+"""Markdown-only input loader and structure-aware semantic chunker.
+
+Designed to consume clean Markdown produced by upstream document parsers
+such as MinerU, Marker, Docling, or Pandoc.
+"""
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
 @dataclass
@@ -18,185 +20,132 @@ class TextChunk:
     is_continuation: bool = False
 
 
-def parse_page_range(spec: str, total_pages: int) -> tuple[int, int]:
-    """Parse 1-based inclusive page range '23-30' or single page '23'."""
-    s = spec.strip()
-    if "-" in s:
-        a_str, b_str = s.split("-", 1)
-        start, end = int(a_str.strip()), int(b_str.strip())
-    else:
-        start = end = int(s)
-    if start < 1 or end < start or end > total_pages:
-        raise ValueError(f"Invalid page range {spec!r} for PDF with {total_pages} pages")
-    return start, end
-
-
-def inspect_pdf_toc(pdf_path: str | Path) -> dict[str, Any]:
-    import pymupdf
-
-    doc = pymupdf.open(str(pdf_path))
-    total = len(doc)
-    toc = doc.get_toc()
-    entries = []
-    for idx, (level, title, page) in enumerate(toc):
-        end_page = total
-        for next_level, _, next_page in toc[idx + 1 :]:
-            if next_level <= level and next_page > page:
-                end_page = next_page - 1
-                break
-        entries.append(
-            {
-                "index": idx + 1,
-                "level": level,
-                "title": title.strip(),
-                "start_page": page,
-                "end_page": end_page,
-            }
-        )
-    doc.close()
-    return {"path": str(pdf_path), "total_pages": total, "toc": entries}
-
-
-def resolve_chapter_pages(pdf_path: str | Path, chapter_query: str) -> tuple[int, int, str]:
-    info = inspect_pdf_toc(pdf_path)
-    toc = info["toc"]
-    if not toc:
-        raise ValueError("PDF has no Table of Contents; please specify --pages A-B instead.")
-
-    q = chapter_query.strip().lower()
-    # Match exact chapter number like "1" -> "Chapter 1 ..." or "1 ..." at level 1
-    patterns = [
-        re.compile(rf"^(?:chapter|ch\.?)\s+{re.escape(q)}\b", re.IGNORECASE),
-        re.compile(rf"^{re.escape(q)}(?:\s+|[:.\-—])", re.IGNORECASE),
-    ]
-    for pat in patterns:
-        for entry in toc:
-            if entry["level"] == 1 and pat.search(entry["title"]):
-                return entry["start_page"], entry["end_page"], entry["title"]
-
-    # Fallback: substring match across level 1 then any level
-    for lvl_filter in ([1], None):
-        for entry in toc:
-            if lvl_filter is not None and entry["level"] not in lvl_filter:
-                continue
-            if q in entry["title"].lower():
-                return entry["start_page"], entry["end_page"], entry["title"]
-
-    raise ValueError(
-        f"Chapter {chapter_query!r} not found in PDF TOC. Run `natflow-mt inspect-pdf` to view TOC."
-    )
-
-
-def clean_pdf_page_text(raw: str) -> str:
-    """Fix common PDF extraction artifacts: hyphenated wraps, bare page numbers, trailing spaces."""
-    lines = [ln.rstrip() for ln in raw.splitlines()]
-    # Drop isolated page-number lines at very top/bottom
-    while lines and re.fullmatch(r"\d{1,4}", lines[0].strip()):
-        lines.pop(0)
-    while lines and re.fullmatch(r"\d{1,4}", lines[-1].strip()):
-        lines.pop()
-
-    # Re-join words broken with hyphen across lines (e.g., "contin-\nuous" -> "continuous")
-    merged: list[str] = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if (
-            line.endswith("-")
-            and i + 1 < len(lines)
-            and re.search(r"[A-Za-z]-$", line)
-            and re.match(r"^[a-z]", lines[i + 1].lstrip())
-        ):
-            lines[i + 1] = line[:-1] + lines[i + 1].lstrip()
-            i += 1
-            continue
-        merged.append(line)
-        i += 1
-
-    text = "\n".join(merged)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-def extract_pdf_text(
-    pdf_path: str | Path,
-    *,
-    pages: str | None = None,
-    chapter: str | None = None,
-) -> tuple[str, str]:
-    import pymupdf
-
-    doc = pymupdf.open(str(pdf_path))
-    total = len(doc)
-    if chapter is not None and pages is not None:
-        raise ValueError("Specify either --pages or --chapter, not both.")
-
-    if chapter is not None:
-        start, end, label = resolve_chapter_pages(pdf_path, chapter)
-    elif pages is not None:
-        start, end = parse_page_range(pages, total)
-        label = f"Pages {start}-{end}"
-    else:
-        start, end = 1, total
-        label = f"Full PDF (Pages 1-{total})"
-
-    cleaned_pages = []
-    for p in range(start - 1, end):
-        cleaned_pages.append(clean_pdf_page_text(doc[p].get_text("text")))
-    doc.close()
-    return "\n\n".join(p for p in cleaned_pages if p), label
+_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 
 
 def _word_count(text: str) -> int:
     return len(text.split())
 
 
-def semantic_chunk_text(
-    text: str,
+def split_markdown_blocks(markdown: str) -> list[str]:
+    """Split Markdown into atomic blocks without breaking fenced code, $$ math, or tables."""
+    lines = markdown.replace("\r\n", "\n").splitlines()
+    blocks: list[str] = []
+    buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    in_math = False
+
+    def flush() -> None:
+        if buf:
+            text = "\n".join(buf).strip()
+            if text:
+                blocks.append(text)
+            buf.clear()
+
+    for line in lines:
+        stripped = line.strip()
+
+        # Track fenced code blocks (``` or ~~~)
+        if not in_math and (stripped.startswith("```") or stripped.startswith("~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                if buf and not buf[-1].strip():
+                    flush()
+                in_fence = True
+                fence_char = marker
+                buf.append(line)
+                continue
+            if marker == fence_char:
+                buf.append(line)
+                in_fence = False
+                fence_char = ""
+                flush()
+                continue
+
+        if in_fence:
+            buf.append(line)
+            continue
+
+        # Track multi-line display math blocks ($$ ... $$)
+        if stripped == "$$":
+            if not in_math:
+                in_math = True
+                buf.append(line)
+                continue
+            buf.append(line)
+            in_math = False
+            flush()
+            continue
+
+        if in_math:
+            buf.append(line)
+            continue
+
+        # Blank line separates normal blocks
+        if not stripped:
+            flush()
+            continue
+
+        # Headings always start a fresh block
+        if _HEADING_RE.match(stripped):
+            flush()
+            blocks.append(line.strip())
+            continue
+
+        buf.append(line)
+
+    flush()
+    return blocks
+
+
+def semantic_chunk_markdown(
+    markdown: str,
     *,
     target_words: int = 650,
     max_words: int = 900,
 ) -> list[TextChunk]:
-    """Split text into paragraph-preserving semantic chunks without cutting mid-paragraph."""
-    normalized = text.replace("\r\n", "\n").strip()
+    """Group Markdown blocks into heading-aligned semantic chunks without splitting math/tables/code."""
+    normalized = markdown.replace("\r\n", "\n").strip()
     if not normalized:
-        raise ValueError("Input text is empty.")
+        raise ValueError("Input Markdown is empty.")
 
-    # Split into paragraphs separated by blank lines
-    raw_paras = [p.strip() for p in re.split(r"\n\s*\n", normalized) if p.strip()]
-    if not raw_paras:
-        raw_paras = [normalized]
+    raw_blocks = split_markdown_blocks(normalized)
+    if not raw_blocks:
+        raise ValueError("Input Markdown contains no translatable content.")
 
-    # Further split any unusually huge single paragraph by sentence boundaries
-    paras: list[str] = []
-    for p in raw_paras:
-        if _word_count(p) <= max_words:
-            paras.append(p)
+    # Only split oversized plain-text paragraphs (never split code, display math, or tables)
+    blocks: list[str] = []
+    for blk in raw_blocks:
+        is_protected = (
+            blk.startswith("```")
+            or blk.startswith("~~~")
+            or blk.startswith("$$")
+            or (blk.startswith("|") and "\n|" in blk)
+        )
+        if is_protected or _word_count(blk) <= max_words:
+            blocks.append(blk)
         else:
-            sents = re.split(r"(?<=[.!?。！？])\s+", p)
-            buf: list[str] = []
-            buf_w = 0
+            sents = re.split(r"(?<=[.!?。！？])\s+", blk)
+            sbuf: list[str] = []
+            sw_sum = 0
             for s in sents:
                 sw = _word_count(s)
-                if buf and buf_w + sw > target_words:
-                    paras.append(" ".join(buf))
-                    buf = [s]
-                    buf_w = sw
+                if sbuf and sw_sum + sw > target_words:
+                    blocks.append(" ".join(sbuf))
+                    sbuf = [s]
+                    sw_sum = sw
                 else:
-                    buf.append(s)
-                    buf_w += sw
-            if buf:
-                paras.append(" ".join(buf))
-
-    heading_re = re.compile(
-        r"^(?:#{1,6}\s+|(?:Chapter|Section)\s+\d+|\d+(?:\.\d+){0,3}\s+[A-Z\u4e00-\u9fff]|Problems?\b|Exercises?\b|References?\b)"
-    )
+                    sbuf.append(s)
+                    sw_sum += sw
+            if sbuf:
+                blocks.append(" ".join(sbuf))
 
     chunks: list[TextChunk] = []
     cur: list[str] = []
     cur_words = 0
 
-    def flush(is_cont: bool = False) -> None:
+    def flush() -> None:
         nonlocal cur, cur_words
         if not cur:
             return
@@ -207,93 +156,76 @@ def semantic_chunk_text(
                 id=f"chunk{idx}",
                 title=first_line,
                 text="\n\n".join(cur),
-                is_continuation=is_cont,
+                is_continuation=False,
             )
         )
         cur = []
         cur_words = 0
 
-    for para in paras:
-        pw = _word_count(para)
-        is_heading = bool(heading_re.match(para)) and pw <= 25
+    for blk in blocks:
+        bw = _word_count(blk)
+        is_heading = bool(_HEADING_RE.match(blk))
 
-        # Prefer breaking right before a new section heading once chunk has reasonable mass
-        if cur and is_heading and cur_words >= max(200, int(target_words * 0.55)):
-            flush(is_cont=False)
-            cur = [para]
-            cur_words = pw
+        # Prefer clean split right before a Markdown heading once current chunk has enough mass
+        if cur and is_heading and cur_words >= max(180, int(target_words * 0.5)):
+            flush()
+            cur = [blk]
+            cur_words = bw
             continue
 
-        if cur and cur_words + pw > max_words:
-            flush(is_cont=False)
-            cur = [para]
-            cur_words = pw
-            # Mark next chunk as continuation if it does not start with a heading
-            if chunks and not is_heading:
-                # Next flush will be continuation of previous section
-                pass
+        if cur and cur_words + bw > max_words:
+            # Avoid leaving a dangling heading at the very end of the previous chunk
+            if len(cur) > 1 and _HEADING_RE.match(cur[-1]):
+                dangling = cur.pop()
+                flush()
+                cur = [dangling, blk]
+                cur_words = _word_count(dangling) + bw
+            else:
+                flush()
+                cur = [blk]
+                cur_words = bw
             continue
 
-        cur.append(para)
-        cur_words += pw
+        cur.append(blk)
+        cur_words += bw
 
     if cur:
-        flush(is_cont=False)
+        flush()
 
-    # Set continuation flag cleanly for chunks that do not open with a heading
     for i in range(1, len(chunks)):
         first_line = chunks[i].text.splitlines()[0].strip()
-        if not heading_re.match(first_line):
+        if not _HEADING_RE.match(first_line):
             chunks[i].is_continuation = True
 
     return chunks
 
 
-def load_chunks_from_input(
+def load_markdown_input(
     input_spec: str,
     *,
-    pages: str | None = None,
-    chapter: str | None = None,
     chunk_words: int = 650,
 ) -> tuple[list[TextChunk], str]:
-    """Load chunks from stdin ('-'), JSON manifest, PDF, or TXT/MD file."""
+    """Load and chunk Markdown from a .md/.markdown file or stdin ('-')."""
     if input_spec == "-":
         raw = sys.stdin.read()
-        chunks = semantic_chunk_text(raw, target_words=chunk_words, max_words=int(chunk_words * 1.4))
-        return chunks, "stdin"
+        chunks = semantic_chunk_markdown(
+            raw, target_words=chunk_words, max_words=int(chunk_words * 1.4)
+        )
+        return chunks, "stdin.md"
 
     path = Path(input_spec).expanduser().resolve()
     if not path.exists():
-        raise FileNotFoundError(f"Input path does not exist: {path}")
+        raise FileNotFoundError(f"Input Markdown file not found: {path}")
 
     suffix = path.suffix.lower()
-    if suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and "chunks" in data:
-            items = data["chunks"]
-        elif isinstance(data, list):
-            items = data
-        else:
-            raise ValueError("JSON input must be a list of chunk objects or {'chunks': [...]}.")
-        chunks = []
-        for idx, item in enumerate(items, 1):
-            if not isinstance(item, dict) or "text" not in item:
-                raise ValueError(f"Chunk #{idx} missing required 'text' field.")
-            chunks.append(
-                TextChunk(
-                    id=str(item.get("id") or f"chunk{idx}"),
-                    title=str(item.get("title") or f"Chunk {idx}"),
-                    text=str(item["text"]).strip(),
-                    is_continuation=bool(item.get("is_continuation", False)),
-                )
-            )
-        return chunks, path.name
-
-    if suffix == ".pdf":
-        raw, label = extract_pdf_text(path, pages=pages, chapter=chapter)
-        chunks = semantic_chunk_text(raw, target_words=chunk_words, max_words=int(chunk_words * 1.4))
-        return chunks, f"{path.name} ({label})"
+    if suffix not in {".md", ".markdown"}:
+        raise ValueError(
+            f"Unsupported input format {suffix!r}. natflow-mt only accepts Markdown (.md/.markdown) "
+            "or stdin ('-'). Please parse PDF/DOCX/EPUB into Markdown first (e.g., via MinerU)."
+        )
 
     raw = path.read_text(encoding="utf-8")
-    chunks = semantic_chunk_text(raw, target_words=chunk_words, max_words=int(chunk_words * 1.4))
+    chunks = semantic_chunk_markdown(
+        raw, target_words=chunk_words, max_words=int(chunk_words * 1.4)
+    )
     return chunks, path.name

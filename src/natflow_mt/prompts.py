@@ -1,4 +1,4 @@
-"""Optimized Scheme B prompts: Step 0 (Glossary+Tone ONLY) -> Literal -> Source-Isolated Polish -> Gate -> Patch."""
+"""Optimized Scheme B prompts for Markdown input: Step 0 (Glossary+Tone ONLY) -> Literal -> Source-Isolated Polish -> Gate -> Patch."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def get_style_exemplars(preset: str = "textbook", custom_text: str | None = None
 
 def build_step0_prompt(sample_text: str, *, style_name: str = "textbook") -> str:
     """Extract ONLY audience/tone and locked bilingual glossary (NO chapter outline to avoid leakage)."""
-    return f"""你是一名资深中英科技文献总编辑。请快速通读下面的英文原文，输出一份简洁的中文翻译规范（纯文本，控制在 600 字以内），**只包含以下两部分**（不要写章节内容摘要或大纲）：
+    return f"""你是一名资深中英科技文献总编辑。请快速通读下面的英文 Markdown 原文，输出一份简洁的中文翻译规范（纯文本，控制在 600 字以内），**只包含以下两部分**（严禁写章节内容摘要或大纲）：
 
 一、目标读者与行文基调
 说明适配的中文读者群体与文体基调（参考预设：{style_name}），要求准确、克制、清晰、符合中文母语专业阅读习惯。
@@ -39,7 +39,7 @@ def build_step0_prompt(sample_text: str, *, style_name: str = "textbook") -> str
 二、核心术语中英对照锁定表
 列出原文中全部关键专业术语、缩写及专有名词的标准中文译名（格式：`英文术语—标准中文译名`），确保全文分块翻译时术语高度一致。
 
-英文原文：
+英文 Markdown 原文：
 {sample_text}"""
 
 
@@ -49,7 +49,7 @@ def build_step1_literal_prompt(
     *,
     prev_tail: str = "",
     is_continuation: bool = False,
-    plain_text: bool = True,
+    plain_text: bool = False,
 ) -> str:
     tail_block = (
         f"\n上一段译文末尾（仅用于指代与术语衔接，切勿重复输出）：\n{prev_tail}\n"
@@ -59,17 +59,20 @@ def build_step1_literal_prompt(
     cont_rule = (
         "- 本片段承接前文，严禁自行编造“（第2部分）”等分块小标题，直接衔接正文段落。\n"
         if is_continuation
-        else "- 严格保留原文实际出现的章节、图表与习题编号，不要增删标题。\n"
+        else "- 严格保留原文实际出现的标题层级、图表与习题编号，不要增删标题。\n"
     )
     fmt_rule = (
-        "- 输出纯文本，严禁使用 Markdown 语法（禁止 #、**、``` 等符号），公式与表格用清晰纯文本排版。"
+        "- 输出纯净文本（去除 Markdown 标题井号与加粗符号，保留清晰的公式、表格对齐与图注）。"
         if plain_text
-        else "- 保留清晰的 Markdown 结构与公式排版。"
+        else (
+            "- 严格保留原有 Markdown 结构：标题层级（#）、行内与块级 LaTeX 公式（$...$ / $$...$$）原样不改、"
+            "Markdown 表格结构完整、代码块原样保留、图片与链接 URL 原样不改（仅翻译图片说明/链接文字）。"
+        )
     )
-    return f"""你是一名严谨的专业翻译员。请将下方英文原文忠实地直译为中文。
+    return f"""你是一名严谨的专业翻译员。请将下方英文 Markdown 原文忠实地直译为中文。
 
 要求：
-1. 信息 100% 保真，一字不漏：完整保留全部事实、限定词（如“低于/通常/大约/可能/并非全部”）、数值、单位、公式及编号、表格数据、图注与图内标签、章节与习题编号。
+1. 信息 100% 保真，一字不漏：完整保留全部事实、限定词（如“低于/通常/大约/可能/并非全部”）、数值、单位、公式及编号、表格数据、图注与标签、章节与习题编号。
 2. 严格遵守下方术语锁定表。
 3. 本阶段以忠实为第一原则，哪怕略显生硬也不要删减细节或自由发挥。
 {cont_rule}{fmt_rule}
@@ -78,7 +81,7 @@ def build_step1_literal_prompt(
 读者基调与术语表：
 {glossary}
 {tail_block}
-英文原文：
+英文 Markdown 原文：
 {source_text}"""
 
 
@@ -87,13 +90,16 @@ def build_step2_polish_prompt(
     glossary: str,
     style_exemplars: str,
     *,
-    plain_text: bool = True,
+    plain_text: bool = False,
 ) -> str:
     """Source-isolated feature-guided native polish (NO English source text passed!)."""
     fmt_rule = (
         "- 输出纯文本（严禁使用 #、**、``` 等 Markdown 符号），保持清晰空行与表格/公式对齐。"
         if plain_text
-        else "- 保持原有 Markdown 结构与公式格式。"
+        else (
+            "- 严格保留全部 Markdown 语法元素：标题层级、LaTeX 公式（$...$ / $$...$$）、表格列结构、"
+            "代码块、图片路径与链接 URL 一律不得破坏或删改。"
+        )
     )
     return f"""你是一位资深中文文字编辑。下面是一份英文文献的中文直译初稿（已刻意隐藏英文原文，请你完全站在中文母语读者视角审改）。请将其润色为自然流畅、专业凝练的原生中文。
 
@@ -127,7 +133,7 @@ def build_step3_gate_prompt(
     glossary: str,
 ) -> str:
     return f"""你是一名严苛的双语质量门控审校员。请对照【英文原文】与【直译初稿】，检查【润色稿】在去翻译腔过程中是否意外引入以下 4 类硬错误：
-1. 信息删漏：丢失了原文/直译稿中的关键事实、数值、单位、公式、表格项、图注/标签、习题小题或重要限定词。
+1. 信息删漏：丢失了原文/直译稿中的关键事实、数值、单位、LaTeX 公式、表格项、图片链接、图注/标签、习题小题或重要限定词。
 2. 语义偏移：因果反转、物理/技术概念不准、边界或语气强度改变（例如“低于”误作“以下”、“无法”弱化为“难以”）。
 3. 擅自脑补：增加了原文没有的论断，或擅自改动原文专有名词。
 4. 术语漂移：违背术语锁定表约定。
@@ -155,12 +161,12 @@ def build_step4_patch_prompt(
     polished_zh: str,
     issues_json: str,
     *,
-    plain_text: bool = True,
+    plain_text: bool = False,
 ) -> str:
     fmt_rule = (
         "- 保持纯文本格式（严禁 Markdown 符号 #、**、```）。"
         if plain_text
-        else "- 保持原有 Markdown 格式。"
+        else "- 保持原有 Markdown 标题、LaTeX 公式、表格、代码块与图片链接完好无损。"
     )
     return f"""你是一位资深中文文字编辑。请严格按【门控修补清单】对【润色稿】做最小外科手术式修改。
 

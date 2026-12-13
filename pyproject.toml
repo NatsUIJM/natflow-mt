@@ -1,7 +1,7 @@
 [project]
 name = "natflow-mt"
-version = "0.1.0"
-description = "Source-isolated anti-translationese LLM translation pipeline (Literal -> Feature-Guided Native Polish -> Bilingual Minimal-Patch Gate)."
+version = "0.2.0"
+description = "Source-isolated anti-translationese LLM translation pipeline for Markdown documents (Literal -> Feature-Guided Native Polish -> Bilingual Minimal-Patch Gate)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.13,<3.14"
@@ -9,7 +9,6 @@ authors = [
     { name = "UIJM", email = "uijm2004@gmail.com" }
 ]
 dependencies = [
-    "pymupdf>=1.25.0",
     "python-dotenv>=1.0.1",
 ]
 

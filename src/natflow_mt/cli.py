@@ -1,4 +1,4 @@
-"""Command-line interface for natflow-mt (designed for both AI agents and human users)."""
+"""Command-line interface for natflow-mt (Markdown-only input, agent-friendly)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import load_config
-from .ingest import inspect_pdf_toc, load_chunks_from_input
+from .ingest import load_markdown_input
 from .llm_client import OpenAICompatClient
 from .pipeline import PipelineOptions, TranslationPipeline
 
@@ -44,29 +44,14 @@ def _cmd_check_env(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_inspect_pdf(args: argparse.Namespace) -> int:
-    info = inspect_pdf_toc(args.pdf)
-    if args.json:
-        print(json.dumps(info, ensure_ascii=False, indent=2))
-        return 0
-    print(f"PDF: {info['path']} ({info['total_pages']} pages, {len(info['toc'])} TOC entries)")
-    for e in info["toc"]:
-        if e["level"] <= args.max_level:
-            indent = "  " * (e["level"] - 1)
-            print(f"{indent}[L{e['level']}] {e['title']}  (pages {e['start_page']}-{e['end_page']})")
-    return 0
-
-
 def _cmd_translate(args: argparse.Namespace) -> int:
     cfg = load_config(
         args.env_file,
         override_model=args.model,
         override_reasoning=args.reasoning_effort,
     )
-    chunks, source_label = load_chunks_from_input(
+    chunks, source_label = load_markdown_input(
         args.input,
-        pages=args.pages,
-        chapter=args.chapter,
         chunk_words=args.chunk_words,
     )
 
@@ -84,13 +69,18 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         else primary_client
     )
 
+    # Auto-infer output format from extension if --format is not explicitly set
+    fmt = args.format
+    if fmt is None:
+        fmt = "txt" if out_path.suffix.lower() == ".txt" else "md"
+
     opts = PipelineOptions(
         style=args.style,
         style_file=Path(args.style_file).expanduser().resolve() if args.style_file else None,
         glossary_file=Path(args.glossary_file).expanduser().resolve() if args.glossary_file else None,
         save_glossary=Path(args.save_glossary).expanduser().resolve() if args.save_glossary else None,
         skip_step0=args.skip_step0,
-        plain_text=(args.format == "txt"),
+        plain_text=(fmt == "txt"),
         concurrency=max(1, args.concurrency),
         resume=not args.no_resume,
         verbose=not args.quiet,
@@ -98,7 +88,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 
     if not args.quiet:
         print(
-            f"[natflow-mt] source={source_label} | chunks={len(chunks)} "
+            f"[natflow-mt] source={source_label} | chunks={len(chunks)} | out_format={fmt} "
             f"| model={cfg.primary.model} | reasoning={cfg.primary.reasoning_effort} "
             f"| max_tokens={cfg.primary.max_tokens}",
             flush=True,
@@ -128,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="natflow-mt",
         description=(
-            "Source-isolated anti-translationese LLM translation pipeline "
+            "Source-isolated anti-translationese LLM translation pipeline for Markdown "
             "(Literal -> Feature-Guided Native Polish -> Bilingual Minimal-Patch Gate)."
         ),
     )
@@ -142,23 +132,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_env.add_argument("--no-ping", action="store_true", help="Skip /models HTTP connectivity check.")
     p_env.set_defaults(func=_cmd_check_env)
 
-    # inspect-pdf
-    p_pdf = sub.add_parser("inspect-pdf", help="Inspect PDF page count and Table of Contents.")
-    p_pdf.add_argument("pdf", help="Path to PDF file.")
-    p_pdf.add_argument("--max-level", type=int, default=2, help="Max TOC depth to display (default: 2).")
-    p_pdf.add_argument("--json", action="store_true", help="Print TOC as JSON.")
-    p_pdf.set_defaults(func=_cmd_inspect_pdf)
-
     # translate
-    p_tr = sub.add_parser("translate", help="Run the Optimized Scheme B translation pipeline.")
+    p_tr = sub.add_parser("translate", help="Translate a Markdown file (or stdin) via Optimized Scheme B.")
     p_tr.add_argument(
         "-i", "--input", required=True,
-        help="Input file (.txt, .md, .pdf, .json chunk manifest) or '-' for stdin.",
+        help="Input Markdown file (.md / .markdown) or '-' for stdin. Parse PDF/DOCX to Markdown upstream (e.g. via MinerU).",
     )
-    p_tr.add_argument("-o", "--output", required=True, help="Output file path.")
-    p_tr.add_argument("--format", choices=["txt", "md"], default="txt", help="Output format (default: txt).")
-    p_tr.add_argument("--pages", default=None, help="PDF 1-based inclusive page range, e.g. '23-30'.")
-    p_tr.add_argument("--chapter", default=None, help="PDF TOC chapter selector, e.g. '1' or 'Introduction'.")
+    p_tr.add_argument("-o", "--output", required=True, help="Output file path (.md or .txt).")
+    p_tr.add_argument(
+        "--format", choices=["md", "txt"], default=None,
+        help="Output format (default: inferred from output extension; .txt -> plain text, otherwise md).",
+    )
     p_tr.add_argument("--chunk-words", type=int, default=650, help="Target words per semantic chunk (default: 650).")
     p_tr.add_argument(
         "--style", choices=["textbook", "tech", "article"], default="textbook",
