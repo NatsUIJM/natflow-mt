@@ -1,0 +1,13 @@
+[
+  {
+    "id": "chunk1",
+    "title": "1.1 Grid Inertia and Frequency Regulation",
+    "text": "1.1 Grid Inertia and Frequency Regulation\n\nIn conventional alternating-current power grids, the rotating masses of synchronous generators store kinetic energy that naturally resists sudden changes in frequency. Whenever a large generating unit trips offline unexpectedly, an instantaneous mismatch arises between mechanical power input and electrical load demand, causing the system frequency to decline."
+  },
+  {
+    "id": "chunk2",
+    "title": "1.2 Impact of Inverter-Based Resources",
+    "text": "As inverter-based renewable resources such as wind turbines and solar photovoltaics replace synchronous machines, overall system inertia decreases. Maintaining grid stability under high renewable penetration therefore requires combining fast frequency response from battery energy storage systems with grid-forming inverter controls.",
+    "is_continuation": true
+  }
+]
